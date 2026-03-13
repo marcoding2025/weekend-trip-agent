@@ -1,0 +1,658 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+"""
+ReAct代理实现，协调思考-行动-观察-回应流程
+"""
+
+import re
+import json
+import logging
+import asyncio
+from typing import Dict, List, Any, Optional, Callable, Tuple
+
+from ..utils.context_manager import ContextManager
+from ..utils.llm_client import LLMClient
+from ..tools import Tool
+from .prompts import create_system_prompt
+
+# 配置日志
+logger = logging.getLogger(__name__)
+
+
+class ReactAgent:
+    """
+    ReAct代理类，实现思考-行动-观察-回应循环
+    """
+    
+    def __init__(self, 
+                 context_manager: Optional[ContextManager] = None,
+                 max_iterations: int = 12,
+                 debug_mode: bool = False):
+        """
+        初始化ReAct代理
+        
+        参数:
+            context_manager: 上下文管理器实例，如果为None则创建新实例
+            max_iterations: 单次对话中最大工具调用次数，防止无限循环
+            debug_mode: 是否启用调试模式
+        """
+        # 初始化上下文管理器
+        self.context_manager = context_manager or ContextManager()
+        self.llm_client = LLMClient()
+        self.max_iterations = max_iterations
+        self.debug_mode = debug_mode
+        
+        # 添加首次交互标志
+        self.is_first_interaction = True
+        
+        # 初始化系统提示词和ReAct流程提示词
+        self._init_prompts()
+        
+        # 自动注册上下文访问工具
+        try:
+            from ..tools.context_access import ContextAccessTool
+            context_access_tool = ContextAccessTool()
+            if self.register_tool(context_access_tool):
+                logger.info("上下文访问工具注册成功")
+            else:
+                logger.warning("上下文访问工具注册失败")
+        except Exception as e:
+            logger.error(f"注册上下文访问工具时出错: {e}")
+        
+        # 自动注册天气查询工具
+        try:
+            from ..tools.weather import WeatherTool
+            weather_tool = WeatherTool()
+            if self.register_tool(weather_tool):
+                logger.info("天气查询工具注册成功")
+            else:
+                logger.warning("天气查询工具注册失败")
+        except Exception as e:
+            logger.error(f"注册天气查询工具时出错: {e}")
+            
+        # 自动注册路线规划工具
+        try:
+            from ..tools.baidu_route import BaiduRouteTool
+            baidu_route_tool = BaiduRouteTool()
+            if self.register_tool(baidu_route_tool):
+                logger.info("路线规划工具注册成功")
+            else:
+                logger.warning("路线规划工具注册失败")
+        except Exception as e:
+            logger.error(f"注册路线规划工具时出错: {e}")
+            
+        # 自动注册POI查询工具
+        try:
+            from ..tools.baidu_poi import BaiduPOITool
+            baidu_poi_tool = BaiduPOITool()
+            if self.register_tool(baidu_poi_tool):
+                logger.info("POI查询工具注册成功")
+            else:
+                logger.warning("POI查询工具注册失败")
+        except Exception as e:
+            logger.error(f"注册POI查询工具时出错: {e}")
+            
+        # 自动注册方案文档工具
+        try:
+            from ..tools.plan_document import PlanDocumentTool
+            plan_document_tool = PlanDocumentTool()
+            if self.register_tool(plan_document_tool):
+                logger.info("方案文档工具注册成功")
+            else:
+                logger.warning("方案文档工具注册失败")
+        except Exception as e:
+            logger.error(f"注册方案文档工具时出错: {e}")
+    
+    def _init_prompts(self):
+        """
+        初始化系统提示词和ReAct流程提示词
+        按照逻辑顺序先添加角色使命相关提示，再添加ReAct流程和工具提示
+        """
+        # 先检查是否已经存在基础系统提示
+        has_system_prompt = False
+        # 再检查是否已经存在ReAct系统提示
+        has_react_prompt = False
+        
+        for msg in self.context_manager.history:
+            if msg["role"] == "system" and "你的职责与使命" in msg["content"]:
+                has_system_prompt = True
+            if msg["role"] == "system" and "思考-行动-观察-回应流程" in msg["content"]:
+                has_react_prompt = True
+        
+        # 1. 添加角色定位与使命提示（如果不存在）
+        if not has_system_prompt:
+            system_prompt = create_system_prompt()
+            self.context_manager.add_message("system", system_prompt)
+            logger.info("已添加角色定位与使命及工具说明提示")
+    
+    def register_tool(self, tool: Tool) -> bool:
+        """
+        注册工具到代理
+        
+        参数:
+            tool: 实现Tool接口的工具实例
+            
+        返回:
+            bool: 是否注册成功
+        """
+        return self.context_manager.register_tool(tool)
+    
+    def process_user_message(self, user_message: str, 
+                            stream_callback: Optional[Callable[[str, bool], None]] = None) -> str:
+        """
+        处理用户消息，执行ReAct流程
+        
+        参数:
+            user_message: 用户输入的消息
+            stream_callback: 流式回调函数，用于实时显示生成内容
+            
+        返回:
+            str: 最终回复内容
+        """
+        # 清除临时上下文 - 移除标记为临时的工具结果
+        self.context_manager.history = [msg for msg in self.context_manager.history 
+                                      if not (isinstance(msg.get("content"), str) and 
+                                              "[临时上下文，仅当前轮次有效]" in msg.get("content", ""))]
+        
+        # 添加用户消息到上下文
+        self.context_manager.add_message("user", user_message)
+        
+        # 根据是否是首次交互，添加不同的思考提示
+        if self.is_first_interaction:
+            # 只更新首次交互标志，不再插入任何 system 指令
+            self.is_first_interaction = False
+        
+        # 初始化迭代计数和最终回复
+        iteration = 0
+        final_response = ""
+        
+        # 创建流处理器
+        stream_handler = None
+        if stream_callback:
+            stream_handler = StreamHandler(stream_callback)
+        
+        # ReAct状态机循环
+        while iteration < self.max_iterations:
+            # 获取当前上下文
+            context = self.context_manager.get_context_for_llm()
+            
+            # 生成LLM响应
+            response = self._get_llm_response(context, iteration, stream_callback, stream_handler)
+            
+            # 提取工具调用
+            try:
+                tool_call = self._extract_tool_call(response)
+            except Exception as e:
+                logger.error(f"解析工具调用异常: {e}", exc_info=True)
+                tool_call = None
+            
+            # 如果没有工具调用，提取最终回复并结束循环
+            if not tool_call:
+                final_response = response  # 直接使用原始响应
+                
+                # 添加到上下文（如果有效）
+                if final_response and final_response.strip():
+                    self.context_manager.add_message("assistant", final_response)
+                
+                # 确保发送流结束信号，通知UI切换到用户输入状态
+                if stream_callback:
+                    # 发送一个空字符串并设置finished=True，通知流处理结束
+                    stream_callback("", True)
+                
+                break
+            
+            # 发现了工具调用，执行工具并继续循环
+            tool_name, tool_params = tool_call
+            
+            # 提取思考内容
+            thought_action = self._extract_thought_action(response)
+            
+            # 执行工具调用
+            # 简化日志：只记录一行工具调用信息，包含工具名和主要参数
+            keywords = tool_params.get("keywords", "")
+            param_info = keywords if keywords else tool_params.get("action", "")
+            logger.info(f"[工具] {tool_name}: {param_info}")
+            
+            try:
+                result = self._execute_tool(tool_name, tool_params, stream_callback)
+                
+                # 特殊处理：如果是方案文档工具的create或update操作，且成功执行
+                if tool_name == "方案文档工具" and tool_params.get("action") in ["create", "update"] and result and "message" in result:
+                    # 在回复中提示用户方案已生成或更新
+                    plan_message = f"\n\n已为您{result.get('message')}\n您可以通过'查看方案 {result.get('id')}'"
+                    if stream_callback:
+                        stream_callback(plan_message, False)
+                
+            except Exception as e:
+                logger.error(f"工具执行异常: {e}", exc_info=True)
+            
+            # 增加迭代计数
+            iteration += 1
+        
+        # 确保返回有效的最终回复
+        if not final_response:
+            logger.warning("没有生成有效的最终回复")
+            final_response = "很抱歉，我处理您的请求时遇到了问题。"
+        
+        # 新增：如果达到最大工具调用次数，记录warning日志
+        if iteration >= self.max_iterations:
+            logger.warning(f"已达到最大工具调用次数上限（{self.max_iterations}次）")
+        
+        # 只在完成所有工具调用后记录一次
+        if iteration > 0:
+            logger.info(f"完成 {iteration} 次工具调用")
+        
+        return final_response
+    
+    def _get_llm_response(self, context, iteration, stream_callback, stream_handler):
+        """获取LLM响应，支持流式处理"""
+        if stream_callback and stream_handler:
+            # 重置流处理器，并设置是否显示思考过程
+            stream_handler.reset(show_thinking=(iteration==0 or iteration>0))
+            
+            # 如果不是第一次迭代，设置after_observation为True
+            if iteration > 0:
+                stream_handler.after_observation = True
+                
+            return self.llm_client.get_stream_response(
+                context,
+                callback=stream_handler.handle_chunk,
+                interrupt_check=stream_handler.should_interrupt
+            )
+        else:
+            # 使用非流式API
+            return self.llm_client.get_response(context)
+    
+    def _execute_tool(self, tool_name, tool_params, stream_callback):
+        """执行工具调用，添加引导消息"""
+        # 通知用户正在执行工具（如果使用流式回调）
+        if stream_callback:
+            observation_prefix = f"观察: 正在使用{tool_name}查询，请稍候..."
+            stream_callback(observation_prefix, False)
+        
+        # 执行工具调用并获取结果
+        tool_result = self.context_manager.execute_tool(tool_name, **tool_params)
+        
+        # 显示结果预览（如果使用流式回调）
+        if stream_callback:
+            # 只显示结果的前150个字符
+            preview = tool_result[:150] + "..." if len(tool_result) > 150 else tool_result
+            # 注意：空行处理会由StreamHandler内部的_format_message处理
+            result_msg = f"结果: {preview}\n"  # 添加换行符，确保后续内容有空行
+            stream_callback(result_msg, False)
+            
+        # 返回工具结果，以便特殊处理
+        try:
+            # 尝试将结果解析为JSON
+            if isinstance(tool_result, str) and tool_result.strip().startswith('{') and tool_result.strip().endswith('}'):
+                return json.loads(tool_result)
+        except:
+            pass
+        
+        return None
+    
+    # ==================== 文本解析方法 ====================
+    
+    def _extract_tool_call(self, text: str) -> Optional[Tuple[str, Dict]]:
+        """
+        从响应中提取工具调用
+        
+        参数:
+            text: LLM响应文本
+            
+        返回:
+            Optional[Tuple[str, Dict]]: 工具名称和参数，如果没有工具调用则返回None
+        """
+        # 匹配格式：【使用工具: 工具名称, {...参数...】
+        # 或者格式：【使用工具: 工具名称, 参数1: 值1, 参数2: 值2】
+        pattern = r'【使用工具: ([^,]+), (.+?)】'
+        match = re.search(pattern, text, re.DOTALL)
+        
+        if not match:
+            return None
+        
+        tool_name = match.group(1).strip()
+        params_text = match.group(2).strip()
+        
+        # 尝试解析参数
+        try:
+            # 首先尝试作为JSON解析
+            if params_text.startswith('{') and params_text.endswith('}'):
+                params = json.loads(params_text)
+            else:
+                # 否则尝试解析键值对格式
+                params = {}
+                param_pairs = re.findall(r'([^:,]+): ([^,]+)(?:,|$)', params_text)
+                for key, value in param_pairs:
+                    key = key.strip()
+                    value = value.strip().strip('"\'')
+                    params[key] = value
+            
+            return tool_name, params
+            
+        except Exception as e:
+            logger.error(f"解析工具参数出错: {e}, 原始参数文本: {params_text}")
+            # 如果解析失败，提供一个合理的默认值
+            return tool_name, {"keywords": params_text}
+    
+    def _extract_thought_action(self, text: str) -> Optional[str]:
+        """
+        从响应中提取思考和行动部分
+        
+        参数:
+            text: LLM响应文本
+            
+        返回:
+            Optional[str]: 思考和行动文本，如果没有则返回None
+        """
+        # 首先检查是否直接包含工具调用（没有思考前缀的情况）
+        action_pattern = r'(【使用工具:.+?】)'
+        action_match = re.search(action_pattern, text, re.DOTALL)
+        
+        # 如果存在工具调用但没有思考前缀，添加默认思考
+        if action_match and not re.search(r'思考:', text, re.DOTALL):
+            action_text = action_match.group(1).strip()
+            return f"思考: 我需要使用工具获取更多信息。\n\n行动: {action_text}"
+        
+        # 使用正则表达式匹配以"思考:"开头，包含"行动:"，不包含"回应:"的部分
+        thought_pattern = r'(思考:.+?)(?=【使用工具:|$)'
+        thought_match = re.search(thought_pattern, text, re.DOTALL)
+        
+        if not thought_match:
+            return None
+            
+        thought_text = thought_match.group(1).strip()
+        
+        # 提取行动部分(使用工具标记)
+        if action_match:
+            action_text = action_match.group(1).strip()
+            return f"{thought_text}\n\n行动: {action_text}"
+        else:
+            thought_text = thought_text.rstrip()
+            return thought_text
+    
+    def clear_context(self):
+        """
+        清空上下文历史，保留系统消息
+        """
+        self.context_manager.clear()
+        
+        # 确保ReAct流程提示仍然存在
+        self._init_prompts()
+    
+    async def process_user_message_async(self, user_message: str, 
+                                        stream_callback: Optional[Callable[[str, bool], None]] = None) -> str:
+        """
+        异步处理用户消息，执行ReAct流程
+        
+        参数:
+            user_message: 用户输入的消息
+            stream_callback: 流式回调函数，用于实时显示生成内容
+            
+        返回:
+            str: 最终回复内容
+        """
+        # 创建一个执行同步方法的任务
+        return await asyncio.get_event_loop().run_in_executor(
+            None, self.process_user_message, user_message, stream_callback)
+
+
+# ==================== 流处理器 ====================
+
+class StreamHandler:
+    """流式处理器，用于处理LLM的流式输出"""
+    
+    def __init__(self, callback: Callable[[str, bool], None]):
+        """
+        初始化流式处理器
+        
+        参数:
+            callback: 回调函数，用于处理文本块
+        """
+        self.callback = callback
+        self.full_text = ""
+        self.show_thinking = True
+        self.only_show_response = False
+        self.stop_at_tool_call = True
+        self.tool_call_found = False
+        self.after_observation = False  # 添加状态标记，表示是否在观察之后
+        self.last_chunk_was_observation = False  # 跟踪上一个块是否是"观察:"
+        self.last_result_shown = False  # 添加状态标记，表示是否已经显示结果
+        self.final_response_shown = False  # 跟踪是否已经显示了最终回复
+        self.partial_tool_call = False  # 新增：标记是否检测到部分工具调用
+    
+    def reset(self, show_thinking: bool = True, only_show_response: bool = False):
+        """
+        重置处理器状态
+        
+        参数:
+            show_thinking: 是否显示思考过程
+            only_show_response: 是否只显示回应部分
+        """
+        # 重置所有状态变量
+        self.full_text = ""
+        self.show_thinking = show_thinking
+        self.only_show_response = only_show_response
+        self.tool_call_found = False
+        self.last_chunk_was_observation = False  # 重置观察标记
+        self.last_result_shown = False  # 重置结果显示标记
+        self.partial_tool_call = False  # 重置部分工具调用标记
+        # 保持after_observation状态，仅在指定时重置
+        if not show_thinking:
+            # 如果不显示思考过程，表示是新的回合，重置observation状态
+            self.after_observation = False
+    
+    def _is_complete_tool_call(self, text: str) -> bool:
+        """
+        检查文本是否包含完整的工具调用
+        
+        参数:
+            text: 要检查的文本
+            
+        返回:
+            bool: 如果包含完整的工具调用则返回True
+        """
+        # 匹配标准格式的工具调用，确保开始和结束标记都存在
+        standard_pattern = r'【使用工具: [^,]+, .+?】'
+        
+        # 首先检查是否存在标准格式的完整工具调用
+        if re.search(standard_pattern, text, re.DOTALL):
+            # 提取出来并验证工具调用的完整性
+            match = re.search(r'【使用工具: ([^,]+), (.+?)】', text, re.DOTALL)
+            if match:
+                tool_name = match.group(1).strip()
+                params_text = match.group(2).strip()
+                
+                # 判断是否是JSON格式的参数
+                if params_text.startswith('{') and params_text.endswith('}'):
+                    # 验证JSON格式的完整性
+                    try:
+                        json.loads(params_text)
+                        return True
+                    except json.JSONDecodeError:
+                        # JSON解析失败，说明不是完整的JSON
+                        return False
+                else:
+                    # 非JSON格式，只要匹配到完整的【】就认为是完整工具调用
+                    return True
+        
+        # 显式输出调试信息
+        logger.debug(f"工具调用检测：未找到完整的工具调用格式: {text[-50:]}")
+        return False
+    
+    def should_interrupt(self):
+        """
+        检查是否应该中断流处理
+        
+        返回:
+            bool: 当发现工具调用且设置为需要在工具调用时停止时返回True
+        """
+        return self.tool_call_found and self.stop_at_tool_call
+    
+    def _format_message(self, text: str) -> str:
+        """
+        消息格式化函数，统一处理消息间的空行和格式
+        
+        参数:
+            text: 原始文本
+
+        返回:
+            str: 格式化后的文本
+        """
+        # 处理所有特殊消息类型的前缀空行
+        message_prefixes = ["思考:", "行动:", "观察:", "回应:", "结果:"]
+        
+        # 如果是一个新的消息类型开头，确保前面有一个空行
+        for prefix in message_prefixes:
+            if text.lstrip().startswith(prefix):
+                # 检查上一条消息类型
+                if (
+                    (prefix == "行动:" and self.last_chunk_was_observation) or
+                    (prefix == "观察:" and "行动:" in self.full_text) or
+                    (prefix == "思考:" and any(p in self.full_text for p in message_prefixes)) or
+                    (prefix == "回应:" and any(p in self.full_text for p in message_prefixes)) or
+                    (prefix == "结果:" and "观察:" in self.full_text) or
+                    # 重要：确保"思考:"前总是有空行，特别是在"结果:"之后
+                    (prefix == "思考:" and "结果:" in self.full_text)
+                ):
+                    # 如果上一条是其他类型的消息，确保有空行
+                    return f"\n{text}"
+        
+        # 更新上下文状态
+        if "观察:" in text:
+            self.last_chunk_was_observation = True
+        elif "结果:" in text:
+            # 标记当前块包含结果，帮助后续判断
+            self.last_result_shown = True
+        else:
+            # 只有确定不是"观察:"时才重置标志
+            for prefix in message_prefixes:
+                if prefix != "观察:" and text.lstrip().startswith(prefix):
+                    self.last_chunk_was_observation = False
+                    # 如果是思考开头，但前面有结果，确保换行
+                    if prefix == "思考:" and hasattr(self, 'last_result_shown') and self.last_result_shown:
+                        return f"\n{text}"
+                    break
+            
+        return text
+    
+    def handle_chunk(self, text: str, finished: bool):
+        """
+        处理流式文本块
+        
+        参数:
+            text: 当前文本块
+            finished: 是否完成
+        """
+        # 更新完整文本，先更新再检查，确保不会漏掉分散在多个块的工具调用
+        self.full_text += text
+        
+        # 检查是否包含部分工具调用标记
+        if self.stop_at_tool_call and not self.tool_call_found and "【使用工具:" in self.full_text:
+            self.partial_tool_call = True
+            logger.debug("检测到部分工具调用开始标记")
+            
+        # 只有当检测到完整的工具调用时才中断
+        if self.stop_at_tool_call and not self.tool_call_found and self.partial_tool_call:
+            complete_tool_call = self._is_complete_tool_call(self.full_text)
+            if complete_tool_call:
+                self.tool_call_found = True
+                logger.info("检测到完整工具调用，中断流处理")
+                # 立即标记为完成，终止流处理
+                finished = True
+                # 确保回调获得终止信号，但在回调前先完整显示当前块
+                self.callback(text, False)  # 先显示当前块内容
+                self.callback("", True)  # 再发送结束信号
+                return
+        
+        # 特殊处理：检测同一块中的"结果:"和"思考:"模式
+        result_thought_pattern = r'(结果:.+?)(?=思考:)'
+        match = re.search(result_thought_pattern, text, re.DOTALL)
+        
+        # 如果找到"结果:"和"思考:"连在一起的情况，分开处理
+        if match:
+            result_part = match.group(1)
+            thought_part = text[match.end():].strip()
+            
+            # 检查思考部分是否包含完整的工具调用
+            complete_tool_call = False
+            if self.stop_at_tool_call and not self.tool_call_found:
+                complete_tool_call = self._is_complete_tool_call(thought_part)
+                
+            if complete_tool_call:
+                self.tool_call_found = True
+                logger.info("在思考部分检测到完整工具调用，中断流处理")
+                # 发现工具调用时设置为完成
+                finished = True
+            
+            # 决定是否显示当前块
+            should_show = not (self.tool_call_found and self.stop_at_tool_call and not self.after_observation) or finished
+            
+            # 显示内容
+            if should_show and self.show_thinking:
+                # 先显示结果部分
+                self.callback(self._format_message(result_part), False)
+                
+                # 如果发现了工具调用，正确传递finished状态
+                if self.tool_call_found and self.stop_at_tool_call:
+                    # 再显示思考部分，确保有空行，标记为完成以中断流
+                    self.callback(f"\n思考:{thought_part}", False)  # 先显示内容
+                    self.callback("", True)  # 再发送结束信号
+                else:
+                    # 正常显示
+                    self.callback(f"\n思考:{thought_part}", finished)
+                
+                return
+        
+        # 决定是否显示当前块
+        should_show = not (self.tool_call_found and self.stop_at_tool_call and not self.after_observation) or finished
+        
+        # 检查是否有最终回复需要特殊处理
+        if "回应：" in text or "回应:" in text:
+            # 标记这是一个最终回复
+            self.final_response_shown = True
+            
+        # 检查当前文本是否看起来是回复的结尾
+        is_response_ending = False
+        if self.final_response_shown and not self.tool_call_found:
+            # 检查一些常见的对话结束模式
+            ending_patterns = [
+                r'请确认是否同意此方案',
+                r'有任何其他问题',
+                r'祝您活动愉快',
+                r'希望您喜欢这个方案',
+                r'请您选择合适的方案',
+                r'请您考虑以上建议'
+            ]
+            
+            if any(re.search(pattern, self.full_text) for pattern in ending_patterns):
+                is_response_ending = True
+                # 如果是回复结束且未设置完成标志，强制设为完成
+                if not finished:
+                    finished = True
+        
+        # 显示内容
+        if should_show:
+            if self.only_show_response:
+                # 只显示回应部分
+                response_match = re.search(r'回应:(.*?)$', text, re.DOTALL)
+                if response_match:
+                    # 检查是否需要在回应前添加空行
+                    response_text = response_match.group(1)
+                    if self.full_text.strip() != response_text.strip() and "回应:" in self.full_text:
+                        response_text = f"\n{response_text}"
+                    self.callback(response_text, finished or is_response_ending)
+                elif "回应:" in text:
+                    # 如果当前块包含"回应:"前缀，去掉它并检查是否需要空行
+                    clean_text = text.replace("回应:", "")
+                    if any(p in self.full_text for p in ["思考:", "行动:", "观察:", "结果:"]):
+                        clean_text = f"\n{clean_text}"
+                    self.callback(clean_text, finished or is_response_ending)
+                elif not re.search(r'思考:|行动:|观察:', text):
+                    # 如果不包含任何标记，可能是回应的一部分
+                    self.callback(text, finished or is_response_ending)
+            elif self.show_thinking:
+                # 显示所有内容，包括思考过程，应用格式化
+                formatted_text = self._format_message(text)
+                self.callback(formatted_text, finished or is_response_ending)

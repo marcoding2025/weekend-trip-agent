@@ -1,0 +1,514 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+"""
+高德地图路径规划工具
+提供基于高德API的路径规划功能，支持查询不同交通方式（步行、驾车、公交）的耗时
+"""
+
+import os
+import json
+import logging
+import requests
+import traceback
+from datetime import datetime
+from typing import Dict, Any, Optional, List
+from pathlib import Path
+from dotenv import load_dotenv
+
+# 导入工具基类
+from . import Tool
+
+# 配置日志
+logger = logging.getLogger(__name__)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+)
+
+# 加载环境变量
+project_root = Path(__file__).parent.parent.parent
+env_path = project_root / ".env"
+load_dotenv(env_path)
+
+class AMapRouteTool(Tool):
+    """高德地图路径规划工具，封装高德API的路径规划功能"""
+    
+    @property
+    def name(self) -> str:
+        return "高德地图路径规划工具"
+    
+    @property
+    def description(self) -> str:
+        return "查询从A地点到B地点的不同交通方式（步行、驾车、公交）的路线规划和耗时"
+    
+    def __init__(self):
+        """初始化高德地图路径规划工具"""
+        self.api_key = os.getenv("AMAP_API_KEY")
+        if not self.api_key:
+            logger.warning("未找到AMAP_API_KEY环境变量，高德地图路径规划工具将无法正常工作")
+        self.base_url = "https://restapi.amap.com"
+        logger.info("高德地图路径规划工具初始化完成")
+    
+    def execute(self, origin: str = None, destination: str = None, city: str = None, 
+               mode: str = "all", **kwargs) -> str:
+        """
+        执行路径规划查询（Tool接口实现）
+        
+        参数:
+            origin: 出发地名称或坐标（名称如"北京三里屯"，坐标如"116.481499,39.990475"）
+            destination: 目的地名称或坐标
+            city: 城市名称（公交查询必填），如"北京"
+            mode: 交通方式，默认为"all"（查询所有交通方式）
+            
+        返回:
+            str: 格式化的路径规划结果
+        """
+        # 兼容多种参数名
+        origin = kwargs.get('start', kwargs.get('from', origin))
+        destination = kwargs.get('end', kwargs.get('to', destination))
+        city = kwargs.get('city', city)
+        
+        # 设置默认mode为"all"，确保返回所有交通方式
+        mode = "all"
+        
+        # 参数检查
+        if not origin:
+            raise ValueError("必须提供出发地参数")
+        if not destination:
+            raise ValueError("必须提供目的地参数")
+        
+        # 确定需要查询的交通方式
+        modes_to_query = []
+        if mode == "all":
+            modes_to_query = ["walking", "driving", "transit"]
+        elif mode in ["walking", "driving", "transit"]:
+            modes_to_query = [mode]
+        else:
+            raise ValueError("交通方式参数错误，支持的值为：walking, driving, transit, all")
+        
+        # 保存结果的ID
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        sanitized_origin = origin.replace(" ", "_").replace("/", "_")[:30]
+        sanitized_dest = destination.replace(" ", "_").replace("/", "_")[:30]
+        file_id = f"{timestamp}_{sanitized_origin}_to_{sanitized_dest}_route"
+        
+        try:
+            # 如果输入的是地点名称，先转换为经纬度坐标
+            origin_lnglat = self._convert_to_lnglat(origin)
+            if not origin_lnglat:
+                return f"无法解析出发地「{origin}」，请提供明确的地点名称或经纬度坐标"
+            
+            destination_lnglat = self._convert_to_lnglat(destination)
+            if not destination_lnglat:
+                return f"无法解析目的地「{destination}」，请提供明确的地点名称或经纬度坐标"
+            
+            logger.info(f"开始查询从 {origin}({origin_lnglat}) 到 {destination}({destination_lnglat}) 的路线")
+            
+            # 查询各种交通方式的路线
+            results = {}
+            for query_mode in modes_to_query:
+                if query_mode == "walking":
+                    route_data = self.get_walking_route(origin_lnglat, destination_lnglat)
+                    results["walking"] = route_data
+                elif query_mode == "driving":
+                    route_data = self.get_driving_route(origin_lnglat, destination_lnglat)
+                    results["driving"] = route_data
+                elif query_mode == "transit":
+                    if not city:
+                        logger.warning("公交查询需要提供城市名称，将尝试从目的地名称提取城市")
+                        city = self._extract_city_from_address(destination)
+                        if not city:
+                            city = "北京"  # 提供默认城市
+                            logger.warning(f"无法提取城市名称，使用默认城市: {city}")
+                    route_data = self.get_transit_route(origin_lnglat, destination_lnglat, city)
+                    results["transit"] = route_data
+            
+            # 格式化结果
+            formatted_results = self._format_route_results(results, origin, destination)
+            
+            # 缓存结果
+            try:
+                from ..utils.tool_cache import ToolResultCache
+                tool_cache = ToolResultCache()
+                tool_cache.save_tool_result("高德地图路径规划工具", results, file_id)
+                logger.info(f"路径规划结果已保存，ID: {file_id}")
+            except Exception as e:
+                logger.error(f"保存路径规划结果时出错: {e}")
+                return formatted_results
+                
+            return f"{formatted_results}\n\n注意：上述高德地图路径规划工具查询结果的ID是 {file_id}，如需获取完整结果，可使用上下文访问工具: 【使用工具: 上下文访问工具, {{\"action\": \"read_tool_result\", \"resource_type\": \"高德地图路径规划工具\", \"resource_id\": \"{file_id}\"}}】"
+            
+        except Exception as e:
+            logger.error(f"路径规划查询出错: {e}")
+            logger.error(traceback.format_exc())
+            return f"查询从「{origin}」到「{destination}」的路径规划数据时出错: {str(e)}"
+    
+    def _convert_to_lnglat(self, location: str) -> Optional[str]:
+        """
+        将地点名称转换为经纬度坐标
+        
+        参数:
+            location: 地点名称或坐标
+            
+        返回:
+            Optional[str]: 经纬度坐标，格式为"longitude,latitude"
+        """
+        # 如果已经是坐标格式，直接返回
+        if "," in location and self._is_valid_lnglat(location):
+            return location
+        
+        # 使用高德地图地理编码API将地点名称转换为坐标
+        url = f"{self.base_url}/v3/geocode/geo"
+        params = {
+            "key": self.api_key,
+            "address": location,
+            "output": "json"
+        }
+        
+        try:
+            response = requests.get(url, params=params)
+            data = response.json()
+            
+            if data.get("status") == "1" and data.get("geocodes") and len(data["geocodes"]) > 0:
+                location = data["geocodes"][0]["location"]
+                logger.info(f"地点「{location}」的坐标: {location}")
+                return location
+            else:
+                logger.warning(f"地理编码失败，无法解析地点「{location}」")
+                return None
+        except Exception as e:
+            logger.error(f"地理编码API调用出错: {e}")
+            return None
+    
+    def _is_valid_lnglat(self, lnglat: str) -> bool:
+        """
+        检查经纬度坐标格式是否有效
+        
+        参数:
+            lnglat: 经纬度坐标，格式为"longitude,latitude"
+            
+        返回:
+            bool: 是否有效
+        """
+        try:
+            parts = lnglat.split(",")
+            if len(parts) != 2:
+                return False
+            
+            lng = float(parts[0])
+            lat = float(parts[1])
+            
+            return -180 <= lng <= 180 and -90 <= lat <= 90
+        except:
+            return False
+    
+    def _extract_city_from_address(self, address: str) -> Optional[str]:
+        """
+        从地址中提取城市名称
+        
+        参数:
+            address: 地址字符串
+            
+        返回:
+            Optional[str]: 城市名称
+        """
+        # 常见城市名称列表
+        common_cities = ["北京", "上海", "广州", "深圳", "天津", "重庆", "杭州", "南京", "成都", "武汉"]
+        
+        # 简单检查是否包含城市名
+        for city in common_cities:
+            if city in address:
+                return city
+                
+        # 使用地理编码API获取地址的行政区划信息
+        try:
+            url = f"{self.base_url}/v3/geocode/geo"
+            params = {
+                "key": self.api_key,
+                "address": address,
+                "output": "json"
+            }
+            
+            response = requests.get(url, params=params)
+            data = response.json()
+            
+            if data.get("status") == "1" and data.get("geocodes") and len(data["geocodes"]) > 0:
+                city = data["geocodes"][0].get("city", "")
+                if city:
+                    return city
+                # 如果没有city字段，尝试使用province字段
+                province = data["geocodes"][0].get("province", "")
+                if province in common_cities:
+                    return province
+            
+            return None
+        except Exception as e:
+            logger.error(f"提取城市名称时出错: {e}")
+            return None
+    
+    def get_walking_route(self, origin: str, destination: str) -> Dict[str, Any]:
+        """
+        获取步行路线规划
+        
+        参数:
+            origin: 出发点坐标
+            destination: 目的地坐标
+            
+        返回:
+            Dict[str, Any]: 步行路线规划数据
+        """
+        url = f"{self.base_url}/v3/direction/walking"
+        params = {
+            "key": self.api_key,
+            "origin": origin,
+            "destination": destination,
+            "output": "json"
+        }
+        
+        response = requests.get(url, params=params)
+        return response.json()
+    
+    def get_driving_route(self, origin: str, destination: str) -> Dict[str, Any]:
+        """
+        获取驾车路线规划
+        
+        参数:
+            origin: 出发点坐标
+            destination: 目的地坐标
+            
+        返回:
+            Dict[str, Any]: 驾车路线规划数据
+        """
+        url = f"{self.base_url}/v3/direction/driving"
+        params = {
+            "key": self.api_key,
+            "origin": origin,
+            "destination": destination,
+            "extensions": "all",  # 返回详细信息，包括打车费用
+            "output": "json"
+        }
+        
+        response = requests.get(url, params=params)
+        return response.json()
+    
+    def get_transit_route(self, origin: str, destination: str, city: str) -> Dict[str, Any]:
+        """
+        获取公交路线规划
+        
+        参数:
+            origin: 出发点坐标
+            destination: 目的地坐标
+            city: 城市名称
+            
+        返回:
+            Dict[str, Any]: 公交路线规划数据
+        """
+        url = f"{self.base_url}/v3/direction/transit/integrated"
+        params = {
+            "key": self.api_key,
+            "origin": origin,
+            "destination": destination,
+            "city": city,
+            "output": "json"
+        }
+        
+        response = requests.get(url, params=params)
+        return response.json()
+    
+    def _format_route_results(self, results: Dict[str, Dict], origin_name: str, destination_name: str) -> str:
+        """
+        格式化路径规划结果
+        
+        参数:
+            results: 各种交通方式的路径规划结果
+            origin_name: 出发地名称
+            destination_name: 目的地名称
+            
+        返回:
+            str: 格式化的路径规划结果
+        """
+        formatted = [f"## 从 {origin_name} 到 {destination_name} 的路线规划\n"]
+        
+        # 步行路线
+        if "walking" in results:
+            walking_data = results["walking"]
+            if walking_data.get("status") == "1" and walking_data.get("route") and walking_data["route"].get("paths"):
+                path = walking_data["route"]["paths"][0]
+                distance = int(path.get("distance", 0))
+                duration = int(path.get("duration", 0))
+                formatted.append(f"### 🚶‍♂️ 步行")
+                formatted.append(f"- 距离: {self._format_distance(distance)}")
+                formatted.append(f"- 时间: {self._format_duration(duration)}")
+                formatted.append("")
+            else:
+                formatted.append(f"### 🚶‍♂️ 步行")
+                formatted.append("无法获取步行路线")
+                formatted.append("")
+        
+        # 驾车路线
+        if "driving" in results:
+            driving_data = results["driving"]
+            if driving_data.get("status") == "1" and driving_data.get("route") and driving_data["route"].get("paths"):
+                path = driving_data["route"]["paths"][0]
+                distance = int(path.get("distance", 0))
+                duration = int(path.get("duration", 0))
+                traffic_condition = self._get_traffic_condition(path)
+                
+                # 获取打车费用
+                taxi_cost = driving_data["route"].get("taxi_cost", "未知")
+                
+                formatted.append(f"### 🚗 驾车")
+                formatted.append(f"- 距离: {self._format_distance(distance)}")
+                formatted.append(f"- 时间: {self._format_duration(duration)}")
+                if traffic_condition:
+                    formatted.append(f"- 路况: {traffic_condition}")
+                formatted.append(f"- 打车费用: 约 {taxi_cost} 元")
+                formatted.append("")
+            else:
+                formatted.append(f"### 🚗 驾车")
+                formatted.append("无法获取驾车路线")
+                formatted.append("")
+        
+        # 公交路线
+        if "transit" in results:
+            transit_data = results["transit"]
+            if transit_data.get("status") == "1" and transit_data.get("route") and transit_data["route"].get("transits"):
+                # 获取第一条公交路线
+                transit = transit_data["route"]["transits"][0]
+                duration = int(transit.get("duration", 0))
+                walking_distance = int(transit.get("walking_distance", 0))
+                cost = transit.get("cost", "未知")
+                
+                formatted.append(f"### 🚌 公共交通")
+                formatted.append(f"- 时间: {self._format_duration(duration)}")
+                formatted.append(f"- 花费: {cost} 元")
+                formatted.append(f"- 步行距离: {self._format_distance(walking_distance)}")
+                
+                # 添加换乘信息
+                segments = transit.get("segments", [])
+                if segments:
+                    route_info = []
+                    for i, segment in enumerate(segments):
+                        walking = segment.get("walking")
+                        bus = segment.get("bus")
+                        railway = segment.get("railway")
+                        
+                        if walking and int(walking.get("distance", 0)) > 0:
+                            walk_distance = int(walking.get("distance", 0))
+                            route_info.append(f"步行 {self._format_distance(walk_distance)}")
+                        
+                        if bus and bus.get("buslines") and len(bus["buslines"]) > 0:
+                            busline = bus["buslines"][0]
+                            name = busline.get("name", "").split("(")[0].strip()
+                            if name:  # 只有当名称非空时才添加
+                                route_info.append(f"乘坐 {name}")
+                        
+                        if railway:
+                            name = railway.get("name", "").split("(")[0].strip()
+                            if name:  # 只有当名称非空时才添加
+                                route_info.append(f"乘坐 {name}")
+                    
+                    if route_info:
+                        formatted.append(f"- 路线: {' → '.join(route_info)}")
+                formatted.append("")
+            else:
+                formatted.append(f"### 🚌 公共交通")
+                formatted.append("无法获取公交路线")
+                formatted.append("")
+        
+        return "\n".join(formatted)
+    
+    def _format_distance(self, meters: int) -> str:
+        """
+        格式化距离
+        
+        参数:
+            meters: 距离（米）
+            
+        返回:
+            str: 格式化的距离
+        """
+        if meters < 1000:
+            return f"{meters} 米"
+        else:
+            return f"{meters/1000:.1f} 公里"
+    
+    def _format_duration(self, seconds: int) -> str:
+        """
+        格式化时间
+        
+        参数:
+            seconds: 时间（秒）
+            
+        返回:
+            str: 格式化的时间
+        """
+        if seconds < 60:
+            return f"{seconds} 秒"
+        
+        minutes = seconds // 60
+        if minutes < 60:
+            return f"{minutes} 分钟"
+        
+        hours = minutes // 60
+        minutes = minutes % 60
+        
+        if minutes == 0:
+            return f"{hours} 小时"
+        else:
+            return f"{hours} 小时 {minutes} 分钟"
+    
+    def _get_traffic_condition(self, path_data: Dict) -> str:
+        """
+        获取交通状况描述
+        
+        参数:
+            path_data: 路径数据
+            
+        返回:
+            str: 交通状况描述
+        """
+        # 提取路况信息，如果有tmcs字段
+        tmcs = path_data.get("tmcs", [])
+        if not tmcs:
+            return ""
+        
+        # 统计不同路况的路段数量
+        status_counts = {"未知": 0, "畅通": 0, "缓行": 0, "拥堵": 0, "严重拥堵": 0}
+        
+        for tmc in tmcs:
+            status = tmc.get("status", "未知")
+            status_counts[status] = status_counts.get(status, 0) + 1
+        
+        # 生成路况描述
+        condition_parts = []
+        for status, count in status_counts.items():
+            if count > 0 and status != "未知":
+                condition_parts.append(f"{status}路段{count}处")
+        
+        if condition_parts:
+            return "，".join(condition_parts)
+        else:
+            return "路况信息不详"
+
+# 用于命令行测试
+def main():
+    # 设置日志级别
+    logging.basicConfig(level=logging.DEBUG)
+    
+    # 创建工具
+    tool = AMapRouteTool()
+    
+    # 测试参数
+    origin = input("请输入出发地: ") or "北京三里屯"
+    destination = input("请输入目的地: ") or "北京首钢园"
+    city = input("请输入所在城市: ") or "北京"
+    mode = input("请输入交通方式(walking/driving/transit/all): ") or "all"
+    
+    # 执行查询
+    result = tool.execute(origin=origin, destination=destination, city=city, mode=mode)
+    print(result)
+
+if __name__ == "__main__":
+    main() 
